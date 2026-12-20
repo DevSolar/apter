@@ -1,0 +1,1924 @@
+#!/usr/bin/env bash
+# pacter - Helper / porcelain for pacman (Arch Linux / CachyOS)
+# Focuses on precise, noise-free, fast package search and management.
+# Companion to 'apter' (apt/dpkg wrapper) with matching CLI ergonomics.
+
+set -euo pipefail
+
+VERSION="2.0.0"
+
+# Colors (disabled if output is not a terminal or NO_COLOR is set)
+setup_colors() {
+    if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+        COLOR_CYAN=$'\033[1;36m'
+        COLOR_GREEN=$'\033[1;32m'
+        COLOR_YELLOW=$'\033[1;33m'
+        COLOR_RED=$'\033[1;31m'
+        COLOR_BOLD=$'\033[1m'
+        COLOR_DIM=$'\033[2m'
+        COLOR_RESET=$'\033[0m'
+    else
+        COLOR_CYAN=""
+        COLOR_GREEN=""
+        COLOR_YELLOW=""
+        COLOR_RED=""
+        COLOR_BOLD=""
+        COLOR_DIM=""
+        COLOR_RESET=""
+    fi
+}
+
+# Detect available AUR helper (paru preferred on CachyOS, fallback to yay)
+get_aur_helper() {
+    if command -v paru >/dev/null 2>&1; then
+        echo "paru"
+        return 0
+    elif command -v yay >/dev/null 2>&1; then
+        echo "yay"
+        return 0
+    else
+        echo "Error: --aur requested, but no AUR helper ('paru' or 'yay') was found." >&2
+        return 1
+    fi
+}
+
+# Convert shell glob (*, ?, [...]) to extended regex pattern
+glob_to_regex() {
+    local glob="$1"
+    local anchor_end="${2:-true}"
+    local regex=""
+    local i char
+    local in_class=false
+
+    for (( i=0; i<${#glob}; i++ )); do
+        char="${glob:$i:1}"
+        if [[ "$in_class" == true ]]; then
+            if [[ "$char" == "]" ]]; then
+                in_class=false
+                regex="${regex}]"
+            else
+                regex="${regex}${char}"
+            fi
+            continue
+        fi
+
+        case "$char" in
+            "*") regex="${regex}.*" ;;
+            "?") regex="${regex}." ;;
+            "[") in_class=true; regex="${regex}[" ;;
+            ".") regex="${regex}\." ;;
+            "+") regex="${regex}\+" ;;
+            "^") regex="${regex}\^" ;;
+            "$") regex="${regex}\$" ;;
+            "(") regex="${regex}\(" ;;
+            ")") regex="${regex}\)" ;;
+            "{") regex="${regex}\{" ;;
+            "}") regex="${regex}\}" ;;
+            "|") regex="${regex}\|" ;;
+            "\\") regex="${regex}\\" ;;
+            *) regex="${regex}${char}" ;;
+        esac
+    done
+
+    if [[ "$anchor_end" == true ]]; then
+        echo "^${regex}\$"
+    else
+        echo "^${regex}"
+    fi
+}
+
+# Check if string contains shell glob wildcards (*, ?, [...])
+has_glob() {
+    [[ "$1" == *'*'* || "$1" == *'?'* || "$1" == *'['* ]]
+}
+
+# Check if pacman files database (.files) exists
+has_pacman_files_db() {
+    compgen -G '/var/lib/pacman/sync/*.files' >/dev/null 2>&1
+}
+
+# Expand package names / glob patterns against pacman sync + installed foreign packages
+expand_package_args() {
+    local expanded=()
+    for arg in "$@"; do
+        if has_glob "$arg"; then
+            local regex
+            regex=$(glob_to_regex "$arg" true)
+            local matches=()
+            while IFS= read -r pkg; do
+                [[ -n "$pkg" ]] && matches+=("$pkg")
+            done < <({ pacman -Slq 2>/dev/null; pacman -Qmq 2>/dev/null; } | sort -u | grep -E "$regex" | sort -V || true)
+
+            if [[ ${#matches[@]} -eq 0 ]]; then
+                echo "Warning: No packages matched shell glob pattern '$arg'" >&2
+            else
+                expanded+=("${matches[@]}")
+            fi
+        else
+            expanded+=("$arg")
+        fi
+    done
+    if [[ ${#expanded[@]} -gt 0 ]]; then
+        printf "%s\n" "${expanded[@]}"
+    fi
+}
+
+# Format byte count into human-readable MiB / GiB string
+format_bytes() {
+    local bytes="${1:-0}"
+    awk -v b="$bytes" 'BEGIN {
+        if (b < 0) b = 0
+        if (b >= 1073741824) printf "%.2f GiB", b / 1073741824
+        else if (b >= 1048576) printf "%.2f MiB", b / 1048576
+        else if (b >= 1024) printf "%.1f KiB", b / 1024
+        else printf "%d B", b
+    }'
+}
+
+usage() {
+    cat <<EOF
+pacter v${VERSION} - Helper / porcelain for pacman (Arch / CachyOS)
+
+Usage:
+  pacter search [--aur] <query...>          Search repository packages (names and descriptions)
+  pacter info [--aur] <package|glob...>     Show clean description and version status (supports globs)
+  pacter install [--aur] [opts] <pkg...>    Install exact packages cleanly
+  pacter remove [opts] <pkg...>             Remove packages + unneeded deps ('purge' drops .pacsave)
+  pacter world [options]                    List explicitly installed packages (pacman -Qe)
+  pacter check [--files] [--aur]            Safely check for available updates (no partial upgrades)
+  pacter upgrade [--aur] [opts]             List upgradable packages cleanly and perform full upgrade
+  pacter orphans [options]                  List or remove unneeded orphan dependency packages
+  pacter clean [--all] [--aur]              Inspect and clean cached package archives
+  pacter who <file|cmd...>                  Find package that provides a given file or command
+  pacter what <package|glob...>             List all files installed by package(s) (supports globs)
+  pacter history [options]                  Display clean timeline of past package operations
+  pacter help                               Show this help message
+  pacter version                            Show version information
+
+Examples:
+  pacter search clang                       Search official repositories for 'clang'
+  pacter search --aur insync                Search official repositories + AUR for 'insync'
+  pacter info 'clang*'                      Display description and version info matching glob
+  pacter install htop ripgrep               Install exact packages cleanly
+  pacter remove htop                        Remove package and its unneeded dependencies
+  pacter purge htop                         Remove package, unneeded deps, and skip .pacsave backups
+  pacter world                              Show explicitly installed packages
+  pacter check                              Check for available updates safely
+  pacter clean                              Safely prune old cached packages (keeps last 2 versions)
+  pacter who /usr/bin/gcc                   Find which package provides /usr/bin/gcc
+  pacter what bash                          List all files installed by package 'bash'
+  pacter history -n 5                       Show last 5 package operations in pacman.log
+EOF
+}
+
+# Stream filter for pacman install / upgrade / remove output
+filter_pacman_output() {
+    local inst_re='^(\([0-9]+/[0-9]+\)[[:space:]]+)?(installing|upgrading|reinstalling|downgrading|removing)[[:space:]]+([^[:space:]]+)'
+    local opt_hdr_re='^Optional dependencies for[[:space:]]+(.+)'
+    local err_re='^error:'
+    local warn_re='^warning:'
+    local in_optdeps=false
+
+    while IFS= read -r line; do
+        if [[ "$line" =~ $inst_re ]]; then
+            in_optdeps=false
+            local action="${BASH_REMATCH[2]}"
+            local pkg="${BASH_REMATCH[3]}"
+            pkg="${pkg%...}"
+            case "$action" in
+                installing)
+                    printf "  %sInstalling:%s %s\n" "$COLOR_CYAN" "$COLOR_RESET" "$pkg"
+                    ;;
+                upgrading)
+                    printf "  %sUpgrading:%s %s\n" "$COLOR_GREEN" "$COLOR_RESET" "$pkg"
+                    ;;
+                reinstalling)
+                    printf "  %sReinstalling:%s %s\n" "$COLOR_CYAN" "$COLOR_RESET" "$pkg"
+                    ;;
+                downgrading)
+                    printf "  %sDowngrading:%s %s\n" "$COLOR_YELLOW" "$COLOR_RESET" "$pkg"
+                    ;;
+                removing)
+                    printf "  %sRemoving:%s %s\n" "$COLOR_YELLOW" "$COLOR_RESET" "$pkg"
+                    ;;
+            esac
+        elif [[ "$line" =~ $opt_hdr_re ]]; then
+            in_optdeps=true
+            printf "  %sOptional deps for %s:%s\n" "$COLOR_DIM" "${BASH_REMATCH[1]}" "$COLOR_RESET"
+        elif [[ "$in_optdeps" == true && "$line" =~ ^[[:space:]]+ ]]; then
+            printf "    %s%s%s\n" "$COLOR_DIM" "${line#"${line%%[![:space:]]*}"}" "$COLOR_RESET"
+        elif [[ "$line" =~ $err_re ]]; then
+            in_optdeps=false
+            printf "  %s%s%s\n" "$COLOR_RED" "$line" "$COLOR_RESET" >&2
+        elif [[ "$line" =~ $warn_re ]]; then
+            in_optdeps=false
+            printf "  %s%s%s\n" "$COLOR_YELLOW" "$line" "$COLOR_RESET" >&2
+        else
+            in_optdeps=false
+        fi
+    done
+}
+
+# Search implementation
+cmd_search() {
+    local queries=()
+    local use_aur=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --aur)
+                use_aur=true
+                shift
+                ;;
+            -a|--all)
+                # Accepted for backward compatibility with apter
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter search [--aur] <query...>
+
+Searches pacman repositories across package names and descriptions.
+Deduplicates packages present in multiple repositories (e.g. cachyos-v3 and extra)
+and highlights installed packages in green. Supports shell glob patterns (*, ?, [...]).
+
+Options:
+  --aur         Include AUR packages in search results (uses paru/yay)
+  -h, --help    Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                queries+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#queries[@]} -eq 0 ]]; then
+        echo "Error: No search query provided." >&2
+        echo "Run 'pacter search --help' for usage." >&2
+        return 1
+    fi
+
+    local aur_helper=""
+    if [[ "$use_aur" == true ]]; then
+        aur_helper=$(get_aur_helper) || return 1
+    fi
+
+    declare -A installed_pkgs
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] && installed_pkgs["$pkg"]=1
+    done < <(pacman -Qq 2>/dev/null || true)
+
+    for query in "${queries[@]}"; do
+        local search_arg="$query"
+        local glob_regex=""
+        if has_glob "$query"; then
+            glob_regex=$(glob_to_regex "$query" true)
+            if [[ "$use_aur" == true ]]; then
+                # AUR RPC expects a literal substring, not regex; extract longest literal chunk
+                search_arg=$(awk '{
+                    n = split($0, parts, /[*?]|\[[^]]*\]/)
+                    best = ""
+                    for (i = 1; i <= n; i++) {
+                        if (length(parts[i]) > length(best)) best = parts[i]
+                    }
+                    print best
+                }' <<< "$query")
+            else
+                search_arg="$glob_regex"
+            fi
+        fi
+
+        local raw_out=""
+        if [[ "$use_aur" == true ]]; then
+            raw_out=$(LC_ALL=C "$aur_helper" -Ss --color never -- "$search_arg" 2>/dev/null || true)
+        else
+            raw_out=$(LC_ALL=C pacman -Ss --color never -- "$search_arg" 2>/dev/null || true)
+        fi
+
+        local total_matches=0
+        declare -A seen_pkgs=()
+
+        # Parse 2-line pacman/paru -Ss format into tab-separated: repo \t pkg \t ver \t desc
+        while IFS=$'\t' read -r repo pkg_name pkg_ver desc; do
+            [[ -z "$pkg_name" ]] && continue
+            if [[ -n "${seen_pkgs[$pkg_name]:-}" ]]; then
+                continue
+            fi
+            seen_pkgs["$pkg_name"]=1
+
+            local tags=""
+            local tag_width=0
+            if [[ -n "${installed_pkgs[$pkg_name]:-}" ]]; then
+                tags="${COLOR_GREEN}[installed]${COLOR_RESET}"
+                tag_width=11
+            fi
+            if [[ "$repo" == "aur" ]]; then
+                if [[ $tag_width -gt 0 ]]; then
+                    tags="${tags} ${COLOR_YELLOW}[AUR]${COLOR_RESET}"
+                    tag_width=$((tag_width + 6))
+                else
+                    tags="${COLOR_YELLOW}[AUR]${COLOR_RESET}"
+                    tag_width=5
+                fi
+            fi
+
+            local pad_len=$((12 - tag_width))
+            (( pad_len < 1 )) && pad_len=1
+            local pad
+            printf -v pad "%*s" "$pad_len" ""
+
+            printf "  %s%-28s%s %s%s%s\n" "$COLOR_CYAN" "$pkg_name" "$COLOR_RESET" "$tags" "$pad" "$desc"
+            total_matches=$((total_matches + 1))
+        done < <(
+            awk -v glob_re="$glob_regex" '
+            BEGIN { pkg = ""; repo = ""; ver = ""; keep = 0 }
+            /^[^[:space:]]+\/[^[:space:]]+/ {
+                split($1, parts, "/")
+                repo = parts[1]
+                pkg = parts[2]
+                ver = $2
+                if (glob_re != "") {
+                    keep = (tolower(pkg) ~ tolower(glob_re)) ? 1 : 0
+                } else {
+                    keep = 1
+                }
+                next
+            }
+            /^[[:space:]]+/ {
+                if (keep && pkg != "") {
+                    desc = $0
+                    sub(/^[[:space:]]+/, "", desc)
+                    printf "%s\t%s\t%s\t%s\n", repo, pkg, ver, desc
+                    pkg = ""
+                    keep = 0
+                }
+            }
+            ' <<< "$raw_out"
+        )
+
+        if [[ $total_matches -eq 0 ]]; then
+            echo "No packages found matching '$query'."
+        fi
+    done
+}
+
+# Info implementation
+cmd_info() {
+    local raw_pkgs=()
+    local use_aur=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --aur)
+                use_aur=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter info [--aur] <package|glob...>
+
+Displays the package description, repository, URL, and version status (installed vs candidate).
+Supports shell glob patterns (e.g. 'clang*', 'linux-cachyos*').
+Filters out noisy technical metadata (hashes, build dates, dependency walls, etc.).
+
+Options:
+  --aur         Query AUR packages as well (uses paru/yay)
+  -h, --help    Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                raw_pkgs+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#raw_pkgs[@]} -eq 0 ]]; then
+        echo "Error: No package specified." >&2
+        echo "Run 'pacter info --help' for usage." >&2
+        return 1
+    fi
+
+    local aur_helper=""
+    if [[ "$use_aur" == true ]]; then
+        aur_helper=$(get_aur_helper) || return 1
+    fi
+
+    local pkgs=()
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] && pkgs+=("$pkg")
+    done < <(expand_package_args "${raw_pkgs[@]}")
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        return 1
+    fi
+
+    for pkg in "${pkgs[@]}"; do
+        local installed_ver=""
+        local q_out
+        q_out=$(LC_ALL=C pacman -Q "$pkg" 2>/dev/null || true)
+        if [[ -n "$q_out" ]]; then
+            installed_ver="${q_out#* }"
+        fi
+
+        local info_out=""
+        local is_local_only=false
+
+        if [[ "$use_aur" == true ]]; then
+            info_out=$(LC_ALL=C "$aur_helper" -Si --color never -- "$pkg" 2>/dev/null || true)
+        else
+            info_out=$(LC_ALL=C pacman -Si --color never -- "$pkg" 2>/dev/null || true)
+        fi
+
+        # Fallback to installed local metadata (e.g. installed AUR/foreign packages)
+        if [[ -z "$info_out" && -n "$installed_ver" ]]; then
+            info_out=$(LC_ALL=C pacman -Qi --color never -- "$pkg" 2>/dev/null || true)
+            is_local_only=true
+        fi
+
+        if [[ -z "$info_out" ]]; then
+            if [[ "$use_aur" == true ]]; then
+                echo "Package '$pkg' not found in repositories or AUR." >&2
+            else
+                echo "Package '$pkg' not found in pacman repositories. (Try 'pacter info --aur $pkg' for AUR.)" >&2
+            fi
+            continue
+        fi
+
+        # Parse only the FIRST stanza (highest-priority repository in pacman.conf)
+        local repo="" candidate_ver="" desc="" url=""
+        while IFS=$'\t' read -r key val; do
+            case "$key" in
+                REPO) repo="$val" ;;
+                VER)  candidate_ver="$val" ;;
+                DESC) desc="$val" ;;
+                URL)  url="$val" ;;
+            esac
+        done < <(
+            awk '
+            /^[[:space:]]*$/ { if (seen) exit; next }
+            /^Repository[[:space:]]*:/ {
+                seen = 1; sub(/^[^:]+:[[:space:]]*/, ""); printf "REPO\t%s\n", $0; next
+            }
+            /^Installed From[[:space:]]*:/ {
+                seen = 1; sub(/^[^:]+:[[:space:]]*/, ""); printf "REPO\t%s\n", $0; next
+            }
+            /^Version[[:space:]]*:/ {
+                seen = 1; sub(/^[^:]+:[[:space:]]*/, ""); printf "VER\t%s\n", $0; next
+            }
+            /^Description[[:space:]]*:/ {
+                seen = 1; sub(/^[^:]+:[[:space:]]*/, ""); printf "DESC\t%s\n", $0; next
+            }
+            /^URL[[:space:]]*:/ {
+                seen = 1; sub(/^[^:]+:[[:space:]]*/, ""); printf "URL\t%s\n", $0; next
+            }
+            ' <<< "$info_out"
+        )
+
+        if [[ "$is_local_only" == true ]]; then
+            if [[ -z "$repo" || "$repo" == "None" ]]; then
+                repo="foreign (AUR/local)"
+            fi
+            candidate_ver=""
+        fi
+
+        printf "%s%-12s%s %s%s%s\n" "$COLOR_CYAN" "Package:" "$COLOR_RESET" "$COLOR_YELLOW" "$pkg" "$COLOR_RESET"
+        if [[ -n "$repo" ]]; then
+            printf "%s%-12s%s %s\n" "$COLOR_CYAN" "Repository:" "$COLOR_RESET" "$repo"
+        fi
+
+        if [[ -n "$installed_ver" ]]; then
+            printf "%s%-12s%s %s%s%s\n" "$COLOR_CYAN" "Installed:" "$COLOR_RESET" "$COLOR_GREEN" "$installed_ver" "$COLOR_RESET"
+        else
+            printf "%s%-12s%s %s(none)%s\n" "$COLOR_CYAN" "Installed:" "$COLOR_RESET" "$COLOR_DIM" "$COLOR_RESET"
+        fi
+
+        if [[ -n "$candidate_ver" ]]; then
+            printf "%s%-12s%s %s\n" "$COLOR_CYAN" "Candidate:" "$COLOR_RESET" "$candidate_ver"
+        else
+            printf "%s%-12s%s %s(not in sync repos)%s\n" "$COLOR_CYAN" "Candidate:" "$COLOR_RESET" "$COLOR_DIM" "$COLOR_RESET"
+        fi
+
+        if [[ -n "$url" && "$url" != "None" ]]; then
+            printf "%s%-12s%s %s\n" "$COLOR_CYAN" "URL:" "$COLOR_RESET" "$url"
+        fi
+
+        echo
+        printf "%sDescription:%s\n" "$COLOR_YELLOW" "$COLOR_RESET"
+        if [[ -n "$desc" ]]; then
+            echo "  $desc"
+        else
+            echo "  (No description available)"
+        fi
+        echo
+    done
+}
+
+# Install implementation
+cmd_install() {
+    local pacman_opts=()
+    local pkgs=()
+    local use_aur=false
+    local auto_yes=false
+    local force_reinstall=false
+    local passthrough_tty=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --aur)
+                use_aur=true
+                shift
+                ;;
+            -y|--yes|--noconfirm)
+                auto_yes=true
+                shift
+                ;;
+            --reinstall)
+                force_reinstall=true
+                shift
+                ;;
+            -b|--dbpath|-r|--root|--arch|--assume-installed|--cachedir|--color|--config|--gpgdir|--hookdir|--ignore|--ignoregroup|--logfile|--overwrite|--print-format|--sysroot)
+                if [[ $# -gt 1 ]]; then
+                    pacman_opts+=("$1" "$2")
+                    shift 2
+                else
+                    pacman_opts+=("$1")
+                    shift
+                fi
+                ;;
+            -p|--print|-w|--downloadonly|-g|--groups)
+                passthrough_tty=true
+                pacman_opts+=("$1")
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter install [--aur] [options] <package...>
+
+Installs specified packages using pacman (or paru/yay with --aur). Wildcards are NOT allowed.
+Skips already up-to-date packages by default (--needed); use --reinstall to force reinstall.
+
+Options:
+  --aur          Install via AUR helper (paru/yay) interactively
+  -y, --yes      Automatic yes to prompts (maps to --noconfirm)
+  --reinstall    Force reinstallation even if package is already up to date
+  -h, --help     Show this help message
+  (Other pacman options such as --asdeps or --overwrite are passed directly to pacman)
+EOF
+                return 0
+                ;;
+            -*)
+                pacman_opts+=("$1")
+                shift
+                ;;
+            *)
+                pkgs+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        echo "Error: No package specified for installation." >&2
+        echo "Run 'pacter install --help' for usage." >&2
+        return 1
+    fi
+
+    for pkg in "${pkgs[@]}"; do
+        if has_glob "$pkg"; then
+            echo "Error: Wildcards are not allowed in 'pacter install' ('$pkg')." >&2
+            echo "Please specify exact package names." >&2
+            return 1
+        fi
+    done
+
+    local needed_opt=()
+    if [[ "$force_reinstall" == false ]]; then
+        needed_opt=(--needed)
+    fi
+
+    # AUR installs run interactively via paru/yay (PKGBUILD review, diffs, build prompts)
+    if [[ "$use_aur" == true ]]; then
+        local aur_helper
+        aur_helper=$(get_aur_helper) || return 1
+        local confirm_opt=()
+        [[ "$auto_yes" == true ]] && confirm_opt=(--noconfirm)
+        "$aur_helper" -S "${needed_opt[@]}" "${confirm_opt[@]}" "${pacman_opts[@]}" "${pkgs[@]}"
+        return $?
+    fi
+
+    # If user passed print/downloadonly/groups flags, pass directly to pacman
+    if [[ "$passthrough_tty" == true ]]; then
+        sudo pacman -S "${needed_opt[@]}" "${pacman_opts[@]}" "${pkgs[@]}"
+        return $?
+    fi
+
+    # Preview transaction cleanly with pacman -Sp
+    local preview_out=""
+    local preview_rc=0
+    preview_out=$(LC_ALL=C pacman -Sp --print-format '%n	%v' "${needed_opt[@]}" "${pacman_opts[@]}" "${pkgs[@]}" 2>&1) || preview_rc=$?
+
+    if [[ $preview_rc -ne 0 ]]; then
+        # If pacman failed because a package does not exist, report cleanly
+        if grep -qE '^error: target not found:' <<< "$preview_out"; then
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && printf "%s%s%s\n" "$COLOR_RED" "$line" "$COLOR_RESET" >&2
+            done <<< "$preview_out"
+            echo "Tip: Try 'pacter install --aur ${pkgs[*]}' if this is an AUR package." >&2
+            return 1
+        fi
+        # Otherwise (e.g. provider selection, package group, or conflict prompt), run pacman interactively
+        local confirm_opt=()
+        [[ "$auto_yes" == true ]] && confirm_opt=(--noconfirm)
+        sudo pacman -S "${needed_opt[@]}" "${confirm_opt[@]}" "${pacman_opts[@]}" "${pkgs[@]}"
+        return $?
+    fi
+
+    # Filter preview lines (ignore 'warning:' lines when counting packages)
+    local to_install=()
+    while IFS= read -r line; do
+        if [[ "$line" == *$'\t'* ]]; then
+            to_install+=("$line")
+        elif [[ "$line" == warning:* ]]; then
+            printf "%s%s%s\n" "$COLOR_YELLOW" "$line" "$COLOR_RESET" >&2
+        fi
+    done <<< "$preview_out"
+
+    if [[ ${#to_install[@]} -eq 0 ]]; then
+        printf "%sAll specified packages are already installed and up to date.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        return 0
+    fi
+
+    printf "%sPackages to install (%d):%s\n" "$COLOR_YELLOW" "${#to_install[@]}" "$COLOR_RESET"
+    for item in "${to_install[@]}"; do
+        local p="${item%%$'\t'*}"
+        local v="${item#*$'\t'}"
+        printf "  %s%-28s%s (%s%s%s)\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$COLOR_GREEN" "$v" "$COLOR_RESET"
+    done
+    echo
+
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with installation? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Installation cancelled."
+            return 0
+        fi
+    fi
+
+    local status=0
+    LC_ALL=C sudo pacman -S --noconfirm --noprogressbar "${needed_opt[@]}" "${pacman_opts[@]}" "${pkgs[@]}" 2>&1 | filter_pacman_output || status=$?
+    if [[ $status -ne 0 ]]; then
+        printf "%sInstallation failed.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+        return $status
+    fi
+}
+
+# Remove implementation
+cmd_remove() {
+    local pacman_opts=()
+    local pkgs=()
+    local is_purge=false
+    local keep_deps=false
+    local auto_yes=false
+    local passthrough_tty=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge|-n|--nosave)
+                is_purge=true
+                shift
+                ;;
+            --keep-deps)
+                keep_deps=true
+                shift
+                ;;
+            -s|--recursive)
+                # Enabled by default; accept for compatibility
+                keep_deps=false
+                shift
+                ;;
+            -y|--yes|--noconfirm)
+                auto_yes=true
+                shift
+                ;;
+            -b|--dbpath|-r|--root|--arch|--assume-installed|--cachedir|--color|--config|--gpgdir|--hookdir|--logfile|--print-format|--sysroot)
+                if [[ $# -gt 1 ]]; then
+                    pacman_opts+=("$1" "$2")
+                    shift 2
+                else
+                    pacman_opts+=("$1")
+                    shift
+                fi
+                ;;
+            -p|--print)
+                passthrough_tty=true
+                pacman_opts+=("$1")
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter remove [options] <package...>
+       pacter purge [options] <package...>
+
+Removes specified packages and their unneeded dependencies (pacman -Rs).
+Wildcards are NOT allowed. Previews all packages to be removed before confirming.
+
+Options:
+  --purge        Also skip saving .pacsave config backups (pacman -Rns)
+  --keep-deps    Remove only the named package(s), leaving dependencies (pacman -R / -Rn)
+  -y, --yes      Automatic yes to prompts (maps to --noconfirm)
+  -h, --help     Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                pacman_opts+=("$1")
+                shift
+                ;;
+            *)
+                pkgs+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        echo "Error: No package specified for removal." >&2
+        echo "Run 'pacter remove --help' for usage." >&2
+        return 1
+    fi
+
+    for pkg in "${pkgs[@]}"; do
+        if has_glob "$pkg"; then
+            echo "Error: Wildcards are not allowed in 'pacter remove' ('$pkg')." >&2
+            echo "Please specify exact package names." >&2
+            return 1
+        fi
+    done
+
+    local remove_flag="-R"
+    [[ "$is_purge" == true ]] && remove_flag="${remove_flag}n"
+    [[ "$keep_deps" == false ]] && remove_flag="${remove_flag}s"
+
+    if [[ "$passthrough_tty" == true ]]; then
+        sudo pacman "$remove_flag" "${pacman_opts[@]}" "${pkgs[@]}"
+        return $?
+    fi
+
+    # Preview removal cleanly with pacman -R[n][s]p
+    local preview_out=""
+    local preview_rc=0
+    preview_out=$(LC_ALL=C pacman "${remove_flag}p" --print-format '%n	%v' "${pacman_opts[@]}" "${pkgs[@]}" 2>&1) || preview_rc=$?
+
+    if [[ $preview_rc -ne 0 ]]; then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && printf "%s%s%s\n" "$COLOR_RED" "$line" "$COLOR_RESET" >&2
+        done <<< "$preview_out"
+        return 1
+    fi
+
+    local to_remove=()
+    while IFS= read -r line; do
+        if [[ "$line" == *$'\t'* ]]; then
+            to_remove+=("$line")
+        elif [[ "$line" == warning:* ]]; then
+            printf "%s%s%s\n" "$COLOR_YELLOW" "$line" "$COLOR_RESET" >&2
+        fi
+    done <<< "$preview_out"
+
+    if [[ ${#to_remove[@]} -eq 0 ]]; then
+        echo "Nothing to remove."
+        return 0
+    fi
+
+    declare -A requested_map=()
+    for pkg in "${pkgs[@]}"; do
+        requested_map["$pkg"]=1
+    done
+
+    printf "%sPackages to remove (%d):%s\n" "$COLOR_YELLOW" "${#to_remove[@]}" "$COLOR_RESET"
+    for item in "${to_remove[@]}"; do
+        local p="${item%%$'\t'*}"
+        local v="${item#*$'\t'}"
+        if [[ -n "${requested_map[$p]:-}" ]]; then
+            printf "  %s%-28s%s (%s%s%s)\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$COLOR_DIM" "$v" "$COLOR_RESET"
+        else
+            printf "  %s%-28s%s (%s%s%s) %s[dependency]%s\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$COLOR_DIM" "$v" "$COLOR_RESET" "$COLOR_DIM" "$COLOR_RESET"
+        fi
+    done
+    echo
+
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with removal? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Removal cancelled."
+            return 0
+        fi
+    fi
+
+    local status=0
+    LC_ALL=C sudo pacman "$remove_flag" --noconfirm --noprogressbar "${pacman_opts[@]}" "${pkgs[@]}" 2>&1 | filter_pacman_output || status=$?
+    if [[ $status -ne 0 ]]; then
+        printf "%sRemoval failed.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+        return $status
+    fi
+}
+
+# World implementation (lists pacman's native explicitly-installed packages)
+cmd_world() {
+    local mode="all"
+    local show_versions=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -t|--top)
+                mode="top"
+                shift
+                ;;
+            --aur|--foreign)
+                mode="foreign"
+                shift
+                ;;
+            --native)
+                mode="native"
+                shift
+                ;;
+            -v|--versions)
+                show_versions=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter world [options]
+
+Lists explicitly installed packages tracked natively by pacman (pacman -Qe).
+
+Options:
+  -t, --top       Show only top-level explicit packages not required by others (-Qet)
+  --aur, --foreign Show only explicitly installed AUR / foreign packages (-Qem)
+  --native        Show only explicitly installed official repo packages (-Qen)
+  -v, --versions  Show package versions (one per line)
+  -h, --help      Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    local query_flag="-Qe"
+    case "$mode" in
+        top)     query_flag="-Qet" ;;
+        foreign) query_flag="-Qem" ;;
+        native)  query_flag="-Qen" ;;
+    esac
+
+    if [[ "$show_versions" == true ]]; then
+        while IFS=' ' read -r pkg ver; do
+            [[ -z "$pkg" ]] && continue
+            printf "  %s%-30s%s %s%s%s\n" "$COLOR_CYAN" "$pkg" "$COLOR_RESET" "$COLOR_DIM" "$ver" "$COLOR_RESET"
+        done < <(pacman "$query_flag" 2>/dev/null || true)
+    else
+        local pkgs
+        pkgs=$(pacman "${query_flag}q" 2>/dev/null | sort || true)
+        if [[ -n "$pkgs" ]]; then
+            if command -v column >/dev/null 2>&1 && [[ -t 1 ]]; then
+                echo "$pkgs" | column
+            else
+                echo "$pkgs"
+            fi
+        fi
+    fi
+}
+
+# Fetch pending repo updates safely via checkupdates (returns 0 on success, 1 on error)
+fetch_repo_updates() {
+    local out=""
+    local rc=0
+    if command -v checkupdates >/dev/null 2>&1; then
+        out=$(LC_ALL=C checkupdates --nocolor 2>&1) || rc=$?
+        # checkupdates exits 2 when there are no updates
+        if [[ $rc -eq 0 ]]; then
+            printf "%s\n" "$out"
+            return 0
+        elif [[ $rc -eq 2 ]]; then
+            return 0
+        else
+            printf "%s\n" "$out" >&2
+            return 1
+        fi
+    else
+        # Fallback if pacman-contrib is not installed (uses local sync DB)
+        out=$(LC_ALL=C pacman -Qu --color never 2>/dev/null || true)
+        [[ -n "$out" ]] && printf "%s\n" "$out"
+        return 0
+    fi
+}
+
+# Check implementation (safe update check without partial-upgrade risk)
+cmd_check() {
+    local update_files=false
+    local check_aur=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--files)
+                update_files=true
+                shift
+                ;;
+            --aur)
+                check_aur=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter check [--files] [--aur]
+
+Safely checks for available package updates using 'checkupdates' (without
+modifying the live pacman sync database, avoiding Arch partial-upgrade issues).
+
+Options:
+  -f, --files   Also refresh the pacman files database ('sudo pacman -Fy') for 'pacter who'
+  --aur         Also check for available AUR package updates (uses paru/yay)
+  -h, --help    Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    if [[ "$update_files" == true ]]; then
+        printf "%sUpdating pacman files database...%s\n" "$COLOR_CYAN" "$COLOR_RESET"
+        if LC_ALL=C sudo pacman -Fy; then
+            printf "%sFiles database updated successfully.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        else
+            printf "%sFailed to update files database.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+            return 1
+        fi
+    fi
+
+    local aur_helper=""
+    if [[ "$check_aur" == true ]]; then
+        aur_helper=$(get_aur_helper) || return 1
+    fi
+
+    printf "%sChecking for available updates...%s\n" "$COLOR_CYAN" "$COLOR_RESET"
+    local repo_updates=""
+    if ! repo_updates=$(fetch_repo_updates); then
+        printf "%sFailed to check for repository updates.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+        return 1
+    fi
+
+    local upgradable=()
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        if [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+-\>[[:space:]]+([^[:space:]]+) ]]; then
+            upgradable+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}"$'\t'"repo")
+        fi
+    done <<< "$repo_updates"
+
+    if [[ "$check_aur" == true ]]; then
+        local aur_updates
+        aur_updates=$(LC_ALL=C "$aur_helper" -Qua --color never 2>/dev/null || true)
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            if [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+-\>[[:space:]]+([^[:space:]]+) ]]; then
+                upgradable+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}"$'\t'"aur")
+            fi
+        done <<< "$aur_updates"
+    fi
+
+    if [[ ${#upgradable[@]} -eq 0 ]]; then
+        printf "%sAll system packages are up to date.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+    else
+        printf "%sUpgradable package(s) (%d):%s\n" "$COLOR_YELLOW" "${#upgradable[@]}" "$COLOR_RESET"
+        for item in "${upgradable[@]}"; do
+            local p cur_v new_v src
+            IFS=$'\t' read -r p cur_v new_v src <<< "$item"
+            if [[ "$src" == "aur" ]]; then
+                printf "  %s%-28s%s %s -> %s%s%s %s[AUR]%s\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$cur_v" "$COLOR_GREEN" "$new_v" "$COLOR_RESET" "$COLOR_YELLOW" "$COLOR_RESET"
+            else
+                printf "  %s%-28s%s %s -> %s%s%s\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$cur_v" "$COLOR_GREEN" "$new_v" "$COLOR_RESET"
+            fi
+        done
+        echo
+        if [[ "$check_aur" == true ]]; then
+            echo "Run 'pacter upgrade --aur' to upgrade."
+        else
+            echo "Run 'pacter upgrade' to upgrade."
+        fi
+    fi
+}
+
+# Upgrade implementation
+cmd_upgrade() {
+    local pacman_opts=()
+    local auto_yes=false
+    local use_aur=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --aur)
+                use_aur=true
+                shift
+                ;;
+            -y|--yes|--noconfirm)
+                auto_yes=true
+                shift
+                ;;
+            -b|--dbpath|-r|--root|--arch|--assume-installed|--cachedir|--color|--config|--gpgdir|--hookdir|--ignore|--ignoregroup|--logfile|--overwrite|--sysroot)
+                if [[ $# -gt 1 ]]; then
+                    pacman_opts+=("$1" "$2")
+                    shift 2
+                else
+                    pacman_opts+=("$1")
+                    shift
+                fi
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter upgrade [--aur] [pacman-options]
+
+Lists all packages with available upgrades (old -> new) and performs a full
+system upgrade ('pacman -Syu', or 'paru -Syu' with --aur).
+
+Options:
+  --aur         Include AUR packages in upgrade (interactive via paru/yay)
+  -y, --yes     Automatic yes to prompts (maps to --noconfirm)
+  -h, --help    Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                pacman_opts+=("$1")
+                shift
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    local aur_helper=""
+    if [[ "$use_aur" == true ]]; then
+        aur_helper=$(get_aur_helper) || return 1
+    fi
+
+    printf "%sChecking for upgradable packages...%s\n" "$COLOR_CYAN" "$COLOR_RESET"
+    local repo_updates=""
+    if ! repo_updates=$(fetch_repo_updates); then
+        printf "%sFailed to check for updates.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+        return 1
+    fi
+
+    local upgradable=()
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        # Format: pkg old_ver -> new_ver
+        if [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+-\>[[:space:]]+([^[:space:]]+) ]]; then
+            upgradable+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}"$'\t'"repo")
+        fi
+    done <<< "$repo_updates"
+
+    if [[ "$use_aur" == true ]]; then
+        local aur_updates
+        aur_updates=$(LC_ALL=C "$aur_helper" -Qua --color never 2>/dev/null || true)
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            if [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+-\>[[:space:]]+([^[:space:]]+) ]]; then
+                upgradable+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}"$'\t'"aur")
+            fi
+        done <<< "$aur_updates"
+    fi
+
+    if [[ ${#upgradable[@]} -eq 0 ]]; then
+        printf "%sAll system packages are up to date.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        return 0
+    fi
+
+    printf "%sUpgradable package(s) (%d):%s\n" "$COLOR_YELLOW" "${#upgradable[@]}" "$COLOR_RESET"
+    for item in "${upgradable[@]}"; do
+        local p cur_v new_v src
+        IFS=$'\t' read -r p cur_v new_v src <<< "$item"
+        if [[ "$src" == "aur" ]]; then
+            printf "  %s%-28s%s %s -> %s%s%s %s[AUR]%s\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$cur_v" "$COLOR_GREEN" "$new_v" "$COLOR_RESET" "$COLOR_YELLOW" "$COLOR_RESET"
+        else
+            printf "  %s%-28s%s %s -> %s%s%s\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$cur_v" "$COLOR_GREEN" "$new_v" "$COLOR_RESET"
+        fi
+    done
+    echo
+
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with upgrading these packages? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Upgrade cancelled."
+            return 0
+        fi
+    fi
+
+    if [[ "$use_aur" == true ]]; then
+        local confirm_opt=()
+        [[ "$auto_yes" == true ]] && confirm_opt=(--noconfirm)
+        if "$aur_helper" -Syu "${confirm_opt[@]}" "${pacman_opts[@]}"; then
+            printf "%sSystem upgrade completed successfully.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        else
+            printf "%sSystem upgrade failed.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+            return 1
+        fi
+    else
+        local status=0
+        LC_ALL=C sudo pacman -Syu --noconfirm --noprogressbar "${pacman_opts[@]}" 2>&1 | filter_pacman_output || status=$?
+        if [[ $status -eq 0 ]]; then
+            printf "%sSystem upgrade completed successfully.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        else
+            printf "%sSystem upgrade failed.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+            echo "Tip: If a package conflict requires manual intervention, run 'sudo pacman -Syu'." >&2
+            return $status
+        fi
+    fi
+}
+
+# Clean implementation (pacman & AUR cache cleanup)
+cmd_clean() {
+    local clean_all=false
+    local clean_aur=false
+    local auto_yes=false
+    local dry_run=false
+    local keep_versions=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all)
+                clean_all=true
+                shift
+                ;;
+            --aur)
+                clean_aur=true
+                shift
+                ;;
+            -k|--keep)
+                if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+                    echo "Error: '$1' requires a non-negative integer." >&2
+                    return 1
+                fi
+                keep_versions="$2"
+                shift 2
+                ;;
+            -n|--dry-run)
+                dry_run=true
+                shift
+                ;;
+            -y|--yes|--noconfirm)
+                auto_yes=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter clean [options]
+       pacter cache [options]
+
+Inspects and cleans cached package archives in /var/cache/pacman/pkg.
+By default, keeps the 2 most recent versions of installed packages and removes
+all cached archives for uninstalled packages (using paccache).
+
+Options:
+  -a, --all        Remove all cached package archives (equivalent to --keep 0)
+  -k, --keep <N>   Number of recent versions of installed packages to keep (default: 2)
+  --aur            Also clean AUR helper build cache (paru/yay)
+  -n, --dry-run    Show cache size and reclaimable space without deleting anything
+  -y, --yes        Automatic yes to prompts
+  -h, --help       Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$keep_versions" ]]; then
+        if [[ "$clean_all" == true ]]; then
+            keep_versions=0
+        else
+            keep_versions=2
+        fi
+    fi
+
+    local aur_helper=""
+    if [[ "$clean_aur" == true ]]; then
+        aur_helper=$(get_aur_helper) || return 1
+    fi
+
+    local cache_dir="/var/cache/pacman/pkg"
+    local before_bytes=0
+    if [[ -d "$cache_dir" ]]; then
+        before_bytes=$(LC_ALL=C du -sb "$cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+        printf "%sPacman cache (%s):%s %s\n" "$COLOR_CYAN" "$cache_dir" "$COLOR_RESET" "$(format_bytes "$before_bytes")"
+    fi
+
+    local aur_cache_dir=""
+    if [[ "$clean_aur" == true ]]; then
+        if [[ "$aur_helper" == "paru" ]]; then
+            aur_cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/paru/clone"
+        elif [[ "$aur_helper" == "yay" ]]; then
+            aur_cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/yay"
+        fi
+        if [[ -n "$aur_cache_dir" && -d "$aur_cache_dir" ]]; then
+            local aur_bytes
+            aur_bytes=$(LC_ALL=C du -sb "$aur_cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+            printf "%sAUR cache (%s):%s %s\n" "$COLOR_CYAN" "$aur_cache_dir" "$COLOR_RESET" "$(format_bytes "$aur_bytes")"
+        fi
+    fi
+
+    local has_paccache=false
+    if command -v paccache >/dev/null 2>&1; then
+        has_paccache=true
+    fi
+
+    local inst_has_candidates=false
+    local uninst_has_candidates=false
+
+    if [[ "$has_paccache" == true ]]; then
+        local dry_inst dry_uninst
+        dry_inst=$(LC_ALL=C paccache --nocolor -dk"$keep_versions" 2>/dev/null || true)
+        dry_uninst=$(LC_ALL=C paccache --nocolor -duk0 2>/dev/null || true)
+
+        local inst_summary="" uninst_summary=""
+        if grep -q 'finished dry run:' <<< "$dry_inst"; then
+            inst_has_candidates=true
+            inst_summary=$(grep 'finished dry run:' <<< "$dry_inst" | sed 's/^==> finished dry run: //')
+        fi
+        if grep -q 'finished dry run:' <<< "$dry_uninst"; then
+            uninst_has_candidates=true
+            uninst_summary=$(grep 'finished dry run:' <<< "$dry_uninst" | sed 's/^==> finished dry run: //')
+        fi
+
+        if [[ "$inst_has_candidates" == true ]]; then
+            printf "  %sInstalled cache (keep %d):%s %s\n" "$COLOR_YELLOW" "$keep_versions" "$COLOR_RESET" "$inst_summary"
+        else
+            printf "  %sInstalled cache (keep %d):%s nothing to prune\n" "$COLOR_DIM" "$keep_versions" "$COLOR_RESET"
+        fi
+        if [[ "$uninst_has_candidates" == true ]]; then
+            printf "  %sUninstalled packages:%s     %s\n" "$COLOR_YELLOW" "$COLOR_RESET" "$uninst_summary"
+        else
+            printf "  %sUninstalled packages:%s     nothing to prune\n" "$COLOR_DIM" "$COLOR_RESET"
+        fi
+    else
+        echo "Note: 'paccache' (pacman-contrib) not found; falling back to 'pacman -Sc'."
+    fi
+
+    if [[ "$dry_run" == true ]]; then
+        return 0
+    fi
+
+    if [[ "$has_paccache" == true && "$inst_has_candidates" == false && "$uninst_has_candidates" == false && "$clean_aur" == false ]]; then
+        printf "%sPackage cache is already clean.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        return 0
+    fi
+
+    echo
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with cleaning package cache? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Cache cleanup cancelled."
+            return 0
+        fi
+    fi
+
+    if [[ "$has_paccache" == true ]]; then
+        if [[ "$inst_has_candidates" == true ]]; then
+            LC_ALL=C sudo paccache --nocolor -rk"$keep_versions" >/dev/null || {
+                printf "%sFailed to clean installed package cache.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+                return 1
+            }
+        fi
+        if [[ "$uninst_has_candidates" == true ]]; then
+            LC_ALL=C sudo paccache --nocolor -ruk0 >/dev/null || {
+                printf "%sFailed to clean uninstalled package cache.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+                return 1
+            }
+        fi
+    else
+        local pac_flag="-Sc"
+        [[ "$clean_all" == true ]] && pac_flag="-Scc"
+        local confirm_opt=()
+        [[ "$auto_yes" == true ]] && confirm_opt=(--noconfirm)
+        sudo pacman "$pac_flag" "${confirm_opt[@]}" || return $?
+    fi
+
+    if [[ -d "$cache_dir" ]]; then
+        local after_bytes freed_bytes
+        after_bytes=$(LC_ALL=C du -sb "$cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+        freed_bytes=$((before_bytes - after_bytes))
+        if (( freed_bytes > 0 )); then
+            printf "%sPacman cache cleaned.%s Freed %s%s%s (%s -> %s).\n" \
+                "$COLOR_GREEN" "$COLOR_RESET" \
+                "$COLOR_CYAN" "$(format_bytes "$freed_bytes")" "$COLOR_RESET" \
+                "$(format_bytes "$before_bytes")" "$(format_bytes "$after_bytes")"
+        else
+            printf "%sPacman cache cleanup completed.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        fi
+    fi
+
+    if [[ "$clean_aur" == true ]]; then
+        local aur_flag="-Sc"
+        [[ "$clean_all" == true ]] && aur_flag="-Scc"
+        local confirm_opt=()
+        [[ "$auto_yes" == true ]] && confirm_opt=(--noconfirm)
+        printf "%sCleaning AUR cache via %s...%s\n" "$COLOR_CYAN" "$aur_helper" "$COLOR_RESET"
+        "$aur_helper" "$aur_flag" --aur "${confirm_opt[@]}" || return $?
+    fi
+}
+
+# Orphans implementation
+cmd_orphans() {
+    local clean_mode=false
+    local auto_yes=false
+    local pacman_opts=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -c|--clean|clean)
+                clean_mode=true
+                shift
+                ;;
+            -y|--yes|--noconfirm)
+                auto_yes=true
+                shift
+                ;;
+            -b|--dbpath|-r|--root|--arch|--cachedir|--color|--config|--gpgdir|--hookdir|--logfile|--sysroot)
+                if [[ $# -gt 1 ]]; then
+                    pacman_opts+=("$1" "$2")
+                    shift 2
+                else
+                    pacman_opts+=("$1")
+                    shift
+                fi
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter orphans [options]
+       pacter autoremove [options]
+
+Lists or cleans packages that were installed as dependencies and are no longer needed (pacman -Qdt).
+
+Options:
+  -c, --clean    Remove orphaned packages from system (pacman -Rns)
+  -y, --yes      Automatic yes to prompts (maps to --noconfirm)
+  -h, --help     Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                pacman_opts+=("$1")
+                shift
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    local orphan_names=()
+    local orphan_lines=()
+    while IFS=' ' read -r pkg ver; do
+        [[ -z "$pkg" ]] && continue
+        orphan_names+=("$pkg")
+        orphan_lines+=("${pkg}"$'\t'"${ver}")
+    done < <(LC_ALL=C pacman -Qdt 2>/dev/null || true)
+
+    if [[ ${#orphan_names[@]} -eq 0 ]]; then
+        printf "%sNo orphaned dependency packages found.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        return 0
+    fi
+
+    printf "%sOrphaned package(s) (%d):%s\n" "$COLOR_YELLOW" "${#orphan_names[@]}" "$COLOR_RESET"
+    for item in "${orphan_lines[@]}"; do
+        local p="${item%%$'\t'*}"
+        local v="${item#*$'\t'}"
+        printf "  %s%-28s%s (%s%s%s)\n" "$COLOR_CYAN" "$p" "$COLOR_RESET" "$COLOR_DIM" "$v" "$COLOR_RESET"
+    done
+    echo
+
+    if [[ "$clean_mode" == true ]]; then
+        if [[ "$auto_yes" == false ]]; then
+            read -r -p "Remove these orphaned packages? [Y/n] " response
+            if [[ "$response" =~ ^[Nn] ]]; then
+                echo "Operation cancelled."
+                return 0
+            fi
+        fi
+
+        local status=0
+        LC_ALL=C sudo pacman -Rns --noconfirm --noprogressbar "${pacman_opts[@]}" "${orphan_names[@]}" 2>&1 | filter_pacman_output || status=$?
+        if [[ $status -eq 0 ]]; then
+            printf "%sOrphaned packages removed successfully.%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+        else
+            printf "%sFailed to remove orphaned packages.%s\n" "$COLOR_RED" "$COLOR_RESET" >&2
+            return $status
+        fi
+    else
+        echo "Tip: Run 'pacter orphans --clean' or 'pacter autoremove' to remove them."
+    fi
+}
+
+# Who implementation (file ownership)
+cmd_who() {
+    local files=()
+    local search_all_repos=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all)
+                search_all_repos=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter who [options] <file|command...>
+
+Shows which package provides the specified file or command.
+Checks installed packages first ('pacman -Qo'), and searches all repository
+packages via 'pacman -F' (or 'pkgfile') when not installed or when -a is passed.
+
+Options:
+  -a, --all     Search all repository packages even if file is installed locally
+  -h, --help    Show this help message
+
+Examples:
+  pacter who /usr/bin/gcc
+  pacter who bash
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                files+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "Error: No file or command specified." >&2
+        echo "Run 'pacter who --help' for usage." >&2
+        return 1
+    fi
+
+    local has_files_db=false
+    if has_pacman_files_db; then
+        has_files_db=true
+    fi
+
+    local has_pkgfile=false
+    if command -v pkgfile >/dev/null 2>&1 && compgen -G '/var/cache/pkgfile/*.files' >/dev/null 2>&1; then
+        has_pkgfile=true
+    fi
+
+    for target in "${files[@]}"; do
+        local path_to_test="$target"
+
+        if [[ ! -e "$path_to_test" ]]; then
+            local found_in_path
+            found_in_path=$(command -v "$target" 2>/dev/null || true)
+            if [[ -n "$found_in_path" && "$found_in_path" == /* ]]; then
+                path_to_test="$found_in_path"
+            fi
+        fi
+
+        local found_any=false
+
+        # 1. Check installed packages via pacman -Qo (unless --all forces repo-wide search)
+        if [[ "$search_all_repos" == false && -e "$path_to_test" ]]; then
+            local qo_out=""
+            qo_out=$(LC_ALL=C pacman -Qo "$path_to_test" 2>/dev/null || true)
+            if [[ -z "$qo_out" ]]; then
+                local real_p
+                real_p=$(realpath "$path_to_test" 2>/dev/null || true)
+                if [[ -n "$real_p" && "$real_p" != "$path_to_test" ]]; then
+                    qo_out=$(LC_ALL=C pacman -Qo "$real_p" 2>/dev/null || true)
+                fi
+            fi
+
+            if [[ -n "$qo_out" ]]; then
+                while IFS= read -r line; do
+                    if [[ "$line" =~ ^(.+)[[:space:]]+is[[:space:]]+owned[[:space:]]+by[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+) ]]; then
+                        printf "  %s%s%s is owned by package %s%s%s %s(%s)%s\n" \
+                            "$COLOR_CYAN" "${BASH_REMATCH[1]}" "$COLOR_RESET" \
+                            "$COLOR_GREEN" "${BASH_REMATCH[2]}" "$COLOR_RESET" \
+                            "$COLOR_DIM" "${BASH_REMATCH[3]}" "$COLOR_RESET"
+                        found_any=true
+                    fi
+                done <<< "$qo_out"
+            fi
+        fi
+
+        # 2. Search repository files database (pacman -F or pkgfile) if not found or --all
+        if [[ "$found_any" == false ]]; then
+            if [[ "$has_files_db" == true ]]; then
+                local query_path="${path_to_test#/}"
+                local f_out=""
+                if [[ "$path_to_test" == /* ]]; then
+                    f_out=$(LC_ALL=C pacman -F --machinereadable -- "$query_path" 2>/dev/null | tr '\0' '\t' || true)
+                else
+                    for prefix in "usr/bin/$query_path" "usr/sbin/$query_path"; do
+                        f_out=$(LC_ALL=C pacman -F --machinereadable -- "$prefix" 2>/dev/null | tr '\0' '\t' || true)
+                        [[ -n "$f_out" ]] && break
+                    done
+                    if [[ -z "$f_out" ]]; then
+                        f_out=$(LC_ALL=C pacman -F --machinereadable -- "$query_path" 2>/dev/null | tr '\0' '\t' || true)
+                    fi
+                fi
+
+                if [[ -n "$f_out" ]]; then
+                    declare -A seen_owners=()
+                    while IFS=$'\t' read -r repo pkg ver fpath; do
+                        [[ -z "$pkg" ]] && continue
+                        local key="${pkg}:/${fpath}"
+                        if [[ -z "${seen_owners[$key]:-}" ]]; then
+                            seen_owners["$key"]=1
+                            printf "  %s/%s%s is owned by package %s%s%s %s(%s)%s\n" \
+                                "$COLOR_CYAN" "$fpath" "$COLOR_RESET" \
+                                "$COLOR_GREEN" "$pkg" "$COLOR_RESET" \
+                                "$COLOR_DIM" "$repo" "$COLOR_RESET"
+                            found_any=true
+                        fi
+                    done <<< "$f_out"
+                fi
+            elif [[ "$has_pkgfile" == true ]]; then
+                local pf_out=""
+                pf_out=$(LC_ALL=C pkgfile -v -- "$path_to_test" 2>/dev/null || true)
+                if [[ -n "$pf_out" ]]; then
+                    declare -A seen_owners=()
+                    while IFS= read -r line; do
+                        [[ -z "$line" ]] && continue
+                        local repo_pkg fpath
+                        repo_pkg=$(awk '{print $1}' <<< "$line")
+                        fpath=$(awk '{print $NF}' <<< "$line")
+                        local pkg="${repo_pkg#*/}"
+                        local repo="${repo_pkg%%/*}"
+                        local key="${pkg}:${fpath}"
+                        if [[ -z "${seen_owners[$key]:-}" ]]; then
+                            seen_owners["$key"]=1
+                            printf "  %s%s%s is owned by package %s%s%s %s(%s)%s\n" \
+                                "$COLOR_CYAN" "$fpath" "$COLOR_RESET" \
+                                "$COLOR_GREEN" "$pkg" "$COLOR_RESET" \
+                                "$COLOR_DIM" "$repo" "$COLOR_RESET"
+                            found_any=true
+                        fi
+                    done <<< "$pf_out"
+                fi
+            fi
+        fi
+
+        if [[ "$found_any" == false ]]; then
+            if [[ "$has_files_db" == true || "$has_pkgfile" == true ]]; then
+                echo "  '$target' was not found in any repository package."
+            else
+                echo "  '$target' is not owned by any installed package."
+                echo "Tip: Run 'pacter check --files' (or 'sudo pacman -Fy') to search uninstalled repository packages too." >&2
+            fi
+        fi
+    done
+}
+
+# What implementation (package files listing)
+cmd_what() {
+    local raw_pkgs=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                cat <<EOF
+Usage: pacter what <package|glob...>
+
+Lists all files installed by the specified package(s).
+Supports shell glob patterns (e.g. 'clang*', 'linux-cachyos*').
+Falls back to repository files database ('pacman -Fl') for uninstalled packages if synced.
+
+Examples:
+  pacter what bash
+  pacter what 'gcc*'
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                raw_pkgs+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#raw_pkgs[@]} -eq 0 ]]; then
+        echo "Error: No package specified." >&2
+        echo "Run 'pacter what --help' for usage." >&2
+        return 1
+    fi
+
+    local pkgs=()
+    for arg in "${raw_pkgs[@]}"; do
+        if has_glob "$arg"; then
+            local regex
+            regex=$(glob_to_regex "$arg" true)
+            local matches=()
+            while IFS= read -r p; do
+                [[ -n "$p" ]] && matches+=("$p")
+            done < <(pacman -Qq 2>/dev/null | grep -E "$regex" | sort -V || true)
+
+            if [[ ${#matches[@]} -eq 0 ]]; then
+                echo "Warning: No installed packages matched shell glob pattern '$arg'" >&2
+            else
+                pkgs+=("${matches[@]}")
+            fi
+        else
+            pkgs+=("$arg")
+        fi
+    done
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        return 1
+    fi
+
+    for pkg in "${pkgs[@]}"; do
+        local files=""
+        local from_repo=false
+        files=$(LC_ALL=C pacman -Qlq "$pkg" 2>/dev/null || true)
+
+        if [[ -z "$files" ]] && has_pacman_files_db; then
+            files=$(LC_ALL=C pacman -Flq "$pkg" 2>/dev/null || true)
+            [[ -n "$files" ]] && from_repo=true
+        fi
+
+        if [[ -z "$files" ]]; then
+            echo "Package '$pkg' is not installed or has no installed files." >&2
+            continue
+        fi
+
+        if [[ "$from_repo" == true ]]; then
+            printf "%sFiles in repository package:%s %s%s%s %s(not installed)%s\n" \
+                "$COLOR_CYAN" "$COLOR_RESET" "$COLOR_YELLOW" "$pkg" "$COLOR_RESET" "$COLOR_DIM" "$COLOR_RESET"
+        else
+            printf "%sFiles installed by package:%s %s%s%s\n" \
+                "$COLOR_CYAN" "$COLOR_RESET" "$COLOR_YELLOW" "$pkg" "$COLOR_RESET"
+        fi
+
+        while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            if [[ "$from_repo" == true && "$file" != /* ]]; then
+                echo "  /$file"
+            else
+                echo "  $file"
+            fi
+        done <<< "$files"
+        echo
+    done
+}
+
+# History implementation
+cmd_history() {
+    local limit=10
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--number)
+                if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+                    echo "Error: '$1' requires a positive integer." >&2
+                    return 1
+                fi
+                limit="$2"
+                shift 2
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: pacter history [options]
+
+Displays a clean chronological timeline of past package operations from /var/log/pacman.log.
+
+Options:
+  -n, --number <N>  Number of recent history events to show (default: 10)
+  -h, --help        Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                if [[ "$1" =~ ^[0-9]+$ ]]; then
+                    limit="$1"
+                else
+                    echo "Unknown argument: $1" >&2
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    local log_file="/var/log/pacman.log"
+    if [[ ! -f "$log_file" ]]; then
+        echo "No history log found at $log_file" >&2
+        return 1
+    fi
+
+    printf "%sRecent Pacman History (last %d entries):%s\n" "$COLOR_CYAN" "$limit" "$COLOR_RESET"
+    awk \
+        -v limit="$limit" \
+        -v c_cyan="$COLOR_CYAN" \
+        -v c_green="$COLOR_GREEN" \
+        -v c_yellow="$COLOR_YELLOW" \
+        -v c_red="$COLOR_RED" \
+        -v c_bold="$COLOR_BOLD" \
+        -v c_dim="$COLOR_DIM" \
+        -v c_reset="$COLOR_RESET" \
+    '
+    function fmt_date(ts) {
+        gsub(/^\[|\]$/, "", ts)
+        sub(/T/, " ", ts)
+        sub(/[+-][0-9]{4}$/, "", ts)
+        return ts
+    }
+    function flush_tx() {
+        if (has_changes) {
+            entry = c_cyan "[" tx_date "]" c_reset "\n"
+            if (tx_cmd != "") entry = entry "  " c_bold "Cmd:" c_reset "   " tx_cmd "\n"
+            if (inst != "")   entry = entry "  " c_green "Inst:" c_reset "  " inst "\n"
+            if (upg != "")    entry = entry "  " c_yellow "Upg:" c_reset "   " upg "\n"
+            if (rem != "")    entry = entry "  " c_red "Rem:" c_reset "   " rem "\n"
+            if (down != "")   entry = entry "  " c_yellow "Down:" c_reset "  " down "\n"
+            if (reinst != "") entry = entry "  " c_dim "Reinst:" c_reset " " reinst "\n"
+            entries[count++] = entry
+        }
+        tx_date = ""; tx_cmd = ""; inst = ""; upg = ""; rem = ""; down = ""; reinst = ""; has_changes = 0
+    }
+    function append_item(list, item) {
+        return (list == "") ? item : list ", " item
+    }
+    {
+        if (!match($0, /^\[[^]]+\]/)) next
+        ts = substr($0, RSTART, RLENGTH)
+        rest = substr($0, RLENGTH + 2)
+
+        if (index(rest, "[PACMAN] Running ") == 1) {
+            flush_tx()
+            tx_date = fmt_date(ts)
+            cmd = substr(rest, length("[PACMAN] Running ") + 1)
+            gsub(/^\x27|\x27$/, "", cmd)
+            tx_cmd = cmd
+        } else if (index(rest, "[ALPM] installed ") == 1) {
+            if (tx_date == "") tx_date = fmt_date(ts)
+            item = substr(rest, length("[ALPM] installed ") + 1)
+            inst = append_item(inst, item)
+            has_changes = 1
+        } else if (index(rest, "[ALPM] upgraded ") == 1) {
+            if (tx_date == "") tx_date = fmt_date(ts)
+            item = substr(rest, length("[ALPM] upgraded ") + 1)
+            upg = append_item(upg, item)
+            has_changes = 1
+        } else if (index(rest, "[ALPM] removed ") == 1) {
+            if (tx_date == "") tx_date = fmt_date(ts)
+            item = substr(rest, length("[ALPM] removed ") + 1)
+            rem = append_item(rem, item)
+            has_changes = 1
+        } else if (index(rest, "[ALPM] downgraded ") == 1) {
+            if (tx_date == "") tx_date = fmt_date(ts)
+            item = substr(rest, length("[ALPM] downgraded ") + 1)
+            down = append_item(down, item)
+            has_changes = 1
+        } else if (index(rest, "[ALPM] reinstalled ") == 1) {
+            if (tx_date == "") tx_date = fmt_date(ts)
+            item = substr(rest, length("[ALPM] reinstalled ") + 1)
+            reinst = append_item(reinst, item)
+            has_changes = 1
+        }
+    }
+    END {
+        flush_tx()
+        start = (count - limit < 0) ? 0 : count - limit
+        for (j = start; j < count; j++) {
+            print entries[j]
+        }
+    }
+    ' "$log_file"
+}
+
+main() {
+    setup_colors
+
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    case "$1" in
+        search|s)
+            shift
+            cmd_search "$@"
+            ;;
+        info|i|show)
+            shift
+            cmd_info "$@"
+            ;;
+        install|in|add)
+            shift
+            cmd_install "$@"
+            ;;
+        remove|rm|uninstall|purge)
+            local subcmd="$1"
+            shift
+            if [[ "$subcmd" == "purge" ]]; then
+                cmd_remove --purge "$@"
+            else
+                cmd_remove "$@"
+            fi
+            ;;
+        world|wlist|list-world)
+            shift
+            cmd_world "$@"
+            ;;
+        check|chk|update|up)
+            shift
+            cmd_check "$@"
+            ;;
+        upgrade|ug)
+            shift
+            cmd_upgrade "$@"
+            ;;
+        clean|cache)
+            shift
+            cmd_clean "$@"
+            ;;
+        orphans|autoremove)
+            local subcmd="$1"
+            shift
+            if [[ "$subcmd" == "autoremove" ]]; then
+                cmd_orphans --clean "$@"
+            else
+                cmd_orphans "$@"
+            fi
+            ;;
+        who|owner)
+            shift
+            cmd_who "$@"
+            ;;
+        what|files|contents)
+            shift
+            cmd_what "$@"
+            ;;
+        history|hist|log)
+            shift
+            cmd_history "$@"
+            ;;
+        version|-v|--version)
+            echo "pacter version ${VERSION}"
+            ;;
+        help|-h|--help)
+            usage
+            ;;
+        *)
+            echo "Unknown command: $1" >&2
+            echo "Run 'pacter help' for available commands." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

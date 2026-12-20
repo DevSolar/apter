@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="2.0.0"
 
 # Colors (disabled if output is not a terminal or NO_COLOR is set)
 setup_colors() {
@@ -99,6 +99,18 @@ expand_package_args() {
     printf "%s\n" "${expanded[@]}"
 }
 
+# Format byte count into human-readable MiB / GiB string
+format_bytes() {
+    local bytes="${1:-0}"
+    awk -v b="$bytes" 'BEGIN {
+        if (b < 0) b = 0
+        if (b >= 1073741824) printf "%.2f GiB", b / 1073741824
+        else if (b >= 1048576) printf "%.2f MiB", b / 1048576
+        else if (b >= 1024) printf "%.1f KiB", b / 1024
+        else printf "%d B", b
+    }'
+}
+
 usage() {
     cat <<EOF
 apter v${VERSION} - Helper / porcelain for apt infrastructure
@@ -107,11 +119,12 @@ Usage:
   apter search <query...>           Search all repository packages (names and descriptions)
   apter info <package|glob...>      Show clean description and version status (supports globs)
   apter install [apt-opts] <pkg...> Install exact packages cleanly
-  apter remove [apt-opts] <pkg...>  Remove exact packages cleanly
+  apter remove [apt-opts] <pkg...>  Remove packages + unneeded deps ('purge' drops config files)
   apter world                       List all packages tracked in world log file
-  apter update                      Quietly update apt package index
-  apter upgrade [apt-opts]          List upgradable packages cleanly and perform upgrade
+  apter check [--files]             Refresh package index and list available updates
+  apter upgrade [apt-opts]          Refresh index, list upgradable packages, and perform upgrade
   apter orphans [options]           List or remove unneeded orphan dependency packages
+  apter clean [--all]               Inspect and clean cached .deb package archives
   apter who <file|cmd...>           Find package that provides a given file or command
   apter what <package|glob...>      List all files installed by package(s) (supports globs)
   apter history [options]           Display clean timeline of past package operations
@@ -122,8 +135,11 @@ Examples:
   apter search clang                Search for packages matching 'clang'
   apter info 'clang-1?'             Display description and version info for clang-14 .. clang-19
   apter install sl htop             Install exact packages cleanly
-  apter remove sl                   Remove exact package cleanly
+  apter remove sl                   Remove package and its unneeded dependencies
+  apter purge sl                    Remove package, unneeded deps, and configuration files
   apter world                       Show tracked packages from world log file
+  apter check                       Refresh index and check for available updates
+  apter clean                       Safely remove obsolete cached .deb archives
   apter who /usr/bin/gcc            Find which package provides /usr/bin/gcc
   apter what adduser                List all files installed by package 'adduser'
   apter history -n 5                Show last 5 package operations in apt history
@@ -481,6 +497,9 @@ cmd_remove() {
     local apt_opts=()
     local pkgs=()
     local is_purge=false
+    local keep_deps=false
+    local auto_yes=false
+    local is_simulate=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -497,17 +516,33 @@ cmd_remove() {
                 is_purge=true
                 shift
                 ;;
+            --keep-deps)
+                keep_deps=true
+                shift
+                ;;
+            -y|--yes)
+                auto_yes=true
+                shift
+                ;;
+            -s|--simulate|--dry-run)
+                is_simulate=true
+                apt_opts+=("$1")
+                shift
+                ;;
             -h|--help)
                 cat <<EOF
 Usage: apter remove [apt-options] <package...>
        apter purge [apt-options] <package...>
 
-Removes specified packages using apt-get. Wildcards are NOT allowed.
-Output is unlocalized (LC_ALL=C) and curbed to show clean removal info only.
+Removes specified packages and their unneeded auto-installed dependencies
+(apt-get remove --auto-remove). Wildcards are NOT allowed.
+Previews all packages to be removed before confirming.
 
 Options:
-  --purge       Remove configuration files as well
-  -h, --help    Show this help message
+  --purge        Remove configuration files as well (apt-get purge --auto-remove)
+  --keep-deps    Remove only the named package(s), keeping unneeded dependencies
+  -y, --yes      Automatic yes to prompts
+  -h, --help     Show this help message
 EOF
                 return 0
                 ;;
@@ -541,8 +576,68 @@ EOF
         action_flag="purge"
     fi
 
+    local auto_rem_opt=()
+    if [[ "$keep_deps" == false ]]; then
+        auto_rem_opt=(--auto-remove)
+    fi
+
+    # Preview removal via apt-get -s
+    local preview_out=""
+    local preview_rc=0
+    preview_out=$(LC_ALL=C apt-get -s -q=2 "$action_flag" "${auto_rem_opt[@]}" "${apt_opts[@]}" "${pkgs[@]}" 2>&1) || preview_rc=$?
+
+    if [[ $preview_rc -ne 0 ]]; then
+        echo "$preview_out" >&2
+        return $preview_rc
+    fi
+
+    local to_remove=()
+    local rem_br_re='^(Remv|Purg)[[:space:]]+([^[:space:]:]+)(:[^[:space:]]+)?[[:space:]]+\[([^\]]+)\]'
+    local rem_par_re='^(Remv|Purg)[[:space:]]+([^[:space:]:]+)(:[^[:space:]]+)?[[:space:]]+\(([^)]+)\)'
+    while IFS= read -r line; do
+        if [[ "$line" =~ $rem_br_re ]]; then
+            to_remove+=("${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[4]}")
+        elif [[ "$line" =~ $rem_par_re ]]; then
+            to_remove+=("${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[4]}")
+        fi
+    done <<< "$preview_out"
+
+    if [[ ${#to_remove[@]} -eq 0 ]]; then
+        echo "Nothing to remove."
+        return 0
+    fi
+
+    declare -A requested_map=()
+    for pkg in "${pkgs[@]}"; do
+        requested_map["$pkg"]=1
+    done
+
+    echo -e "${COLOR_YELLOW}Packages to remove (${#to_remove[@]}):${COLOR_RESET}"
+    for item in "${to_remove[@]}"; do
+        local p="${item%%$'\t'*}"
+        local v="${item#*$'\t'}"
+        if [[ -n "${requested_map[$p]:-}" ]]; then
+            printf "  ${COLOR_CYAN}%-26s${COLOR_RESET} (${COLOR_DIM}%s${COLOR_RESET})\n" "$p" "$v"
+        else
+            printf "  ${COLOR_CYAN}%-26s${COLOR_RESET} (${COLOR_DIM}%s${COLOR_RESET}) ${COLOR_DIM}[dependency]${COLOR_RESET}\n" "$p" "$v"
+        fi
+    done
+    echo
+
+    if [[ "$is_simulate" == true ]]; then
+        return 0
+    fi
+
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with removal? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Removal cancelled."
+            return 0
+        fi
+    fi
+
     local status=0
-    LC_ALL=C sudo apt-get -q=2 -o Dpkg::Use-Pty=0 "$action_flag" "${apt_opts[@]}" "${pkgs[@]}" 2>&1 | filter_apt_remove_output || status=$?
+    LC_ALL=C sudo apt-get -y -q=2 -o Dpkg::Use-Pty=0 "$action_flag" "${auto_rem_opt[@]}" "${apt_opts[@]}" "${pkgs[@]}" 2>&1 | filter_apt_remove_output || status=$?
     if [[ $status -ne 0 ]]; then
         echo "Removal failed." >&2
         return $status
@@ -581,32 +676,86 @@ EOF
     fi
 }
 
-# Update implementation
-cmd_update() {
+# Check implementation (refresh package index and list available updates)
+cmd_check() {
+    local update_files=false
+
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            -f|--files)
+                update_files=true
+                shift
+                ;;
             -h|--help)
-                echo "Usage: apter update"
-                echo "Quietly updates the apt package index."
+                cat <<EOF
+Usage: apter check [--files]
+
+Refreshes the APT package index and lists available package updates without installing them.
+
+Options:
+  -f, --files   Also update the apt-file database ('sudo apt-file update') for 'apter who'
+  -h, --help    Show this help message
+EOF
                 return 0
                 ;;
-            *) shift ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                shift
+                ;;
         esac
     done
 
-    echo -e "${COLOR_CYAN}Updating package index...${COLOR_RESET}"
-    if LC_ALL=C sudo apt-get -q=2 update; then
-        echo -e "${COLOR_GREEN}Package index updated successfully.${COLOR_RESET}"
-    else
+    echo -e "${COLOR_CYAN}Refreshing package index...${COLOR_RESET}"
+    if ! LC_ALL=C sudo apt-get -q=2 update; then
         echo -e "${COLOR_RED}Failed to update package index.${COLOR_RESET}" >&2
         return 1
     fi
+
+    if [[ "$update_files" == true ]]; then
+        if command -v apt-file >/dev/null 2>&1; then
+            echo -e "${COLOR_CYAN}Updating apt-file database...${COLOR_RESET}"
+            if ! LC_ALL=C sudo apt-file update; then
+                echo -e "${COLOR_RED}Failed to update apt-file database.${COLOR_RESET}" >&2
+                return 1
+            fi
+        else
+            echo "Warning: 'apt-file' is not installed. Install it with 'apter install apt-file'." >&2
+        fi
+    fi
+
+    local upgrade_out
+    upgrade_out=$(LC_ALL=C apt-get -s -q=2 upgrade 2>/dev/null || true)
+
+    local upgradable=()
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^Inst\ ([^[:space:]]+)\ \[([^\]]+)\]\ \(([^[:space:]]+) ]]; then
+            upgradable+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}")
+        fi
+    done <<< "$upgrade_out"
+
+    if [[ ${#upgradable[@]} -eq 0 ]]; then
+        echo -e "${COLOR_GREEN}All system packages are up to date.${COLOR_RESET}"
+        return 0
+    fi
+
+    echo -e "${COLOR_YELLOW}Upgradable package(s) (${#upgradable[@]}):${COLOR_RESET}"
+    for item in "${upgradable[@]}"; do
+        local p cur_v new_v
+        IFS=$'\t' read -r p cur_v new_v <<< "$item"
+        printf "  ${COLOR_CYAN}%-26s${COLOR_RESET} %s -> ${COLOR_GREEN}%s${COLOR_RESET}\n" "$p" "$cur_v" "$new_v"
+    done
+    echo
+    echo "Run 'apter upgrade' to upgrade."
 }
 
 # Upgrade implementation
 cmd_upgrade() {
     local apt_opts=()
     local auto_yes=false
+    local no_refresh=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -619,16 +768,25 @@ cmd_upgrade() {
                     shift
                 fi
                 ;;
+            --no-refresh)
+                no_refresh=true
+                shift
+                ;;
             -y|--yes)
                 auto_yes=true
-                apt_opts+=("$1")
                 shift
                 ;;
             -h|--help)
                 cat <<EOF
 Usage: apter upgrade [apt-options]
 
-Lists all packages with available upgrades and performs system upgrade cleanly.
+Refreshes the APT package index, lists all packages with available upgrades,
+and performs a clean system upgrade.
+
+Options:
+  --no-refresh  Skip running 'apt-get update' before checking for upgrades
+  -y, --yes     Automatic yes to prompts
+  -h, --help    Show this help message
 EOF
                 return 0
                 ;;
@@ -641,6 +799,14 @@ EOF
                 ;;
         esac
     done
+
+    if [[ "$no_refresh" == false ]]; then
+        echo -e "${COLOR_CYAN}Refreshing package index...${COLOR_RESET}"
+        if ! LC_ALL=C sudo apt-get -q=2 update; then
+            echo -e "${COLOR_RED}Failed to update package index.${COLOR_RESET}" >&2
+            return 1
+        fi
+    fi
 
     echo -e "${COLOR_CYAN}Checking for upgradable packages...${COLOR_RESET}"
     local upgrade_out
@@ -660,12 +826,8 @@ EOF
 
     echo -e "${COLOR_YELLOW}Upgradable package(s) (${#upgradable[@]}):${COLOR_RESET}"
     for item in "${upgradable[@]}"; do
-        local p
-        p=$(echo "$item" | cut -f1)
-        local cur_v
-        cur_v=$(echo "$item" | cut -f2)
-        local new_v
-        new_v=$(echo "$item" | cut -f3)
+        local p cur_v new_v
+        IFS=$'\t' read -r p cur_v new_v <<< "$item"
         printf "  ${COLOR_CYAN}%-26s${COLOR_RESET} %s -> ${COLOR_GREEN}%s${COLOR_RESET}\n" "$p" "$cur_v" "$new_v"
     done
     echo
@@ -678,11 +840,112 @@ EOF
         fi
     fi
 
-    if LC_ALL=C sudo apt-get -q=2 -o Dpkg::Use-Pty=0 upgrade "${apt_opts[@]}" 2>&1 | filter_apt_install_output; then
+    if LC_ALL=C sudo apt-get -y -q=2 -o Dpkg::Use-Pty=0 upgrade "${apt_opts[@]}" 2>&1 | filter_apt_install_output; then
         echo -e "${COLOR_GREEN}System upgrade completed successfully.${COLOR_RESET}"
     else
         echo -e "${COLOR_RED}System upgrade failed.${COLOR_RESET}" >&2
         return 1
+    fi
+}
+
+# Clean implementation (APT cache cleanup)
+cmd_clean() {
+    local clean_all=false
+    local auto_yes=false
+    local dry_run=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all)
+                clean_all=true
+                shift
+                ;;
+            -n|--dry-run)
+                dry_run=true
+                shift
+                ;;
+            -y|--yes)
+                auto_yes=true
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: apter clean [options]
+       apter cache [options]
+
+Inspects and cleans cached .deb package archives in /var/cache/apt/archives.
+By default, removes only obsolete archives no longer downloadable (apt-get autoclean).
+
+Options:
+  -a, --all      Remove all cached .deb package archives (apt-get clean)
+  -n, --dry-run  Show cache size and what would be cleaned without deleting
+  -y, --yes      Automatic yes to prompts
+  -h, --help     Show this help message
+EOF
+                return 0
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    local cache_dir="/var/cache/apt/archives"
+    local before_bytes=0
+    if [[ -d "$cache_dir" ]]; then
+        before_bytes=$(LC_ALL=C du -sb "$cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+        echo -e "${COLOR_CYAN}APT cache (${cache_dir}):${COLOR_RESET} $(format_bytes "$before_bytes")"
+    fi
+
+    local mode_label="obsolete archives (autoclean)"
+    local apt_action="autoclean"
+    if [[ "$clean_all" == true ]]; then
+        mode_label="all cached archives (clean)"
+        apt_action="clean"
+    fi
+    echo -e "  ${COLOR_YELLOW}Mode:${COLOR_RESET} ${mode_label}"
+
+    if [[ "$clean_all" == false ]]; then
+        local del_count
+        del_count=$(LC_ALL=C apt-get -s autoclean 2>/dev/null | grep -c '^Del ' || true)
+        if [[ "$del_count" -eq 0 ]]; then
+            echo -e "${COLOR_GREEN}APT package cache has no obsolete archives to prune.${COLOR_RESET}"
+            return 0
+        fi
+        echo -e "  ${COLOR_YELLOW}Obsolete archives:${COLOR_RESET} ${del_count} file(s)"
+    fi
+
+    if [[ "$dry_run" == true ]]; then
+        return 0
+    fi
+
+    echo
+    if [[ "$auto_yes" == false ]]; then
+        read -r -p "Proceed with cleaning APT package cache? [Y/n] " response
+        if [[ "$response" =~ ^[Nn] ]]; then
+            echo "Cache cleanup cancelled."
+            return 0
+        fi
+    fi
+
+    if ! LC_ALL=C sudo apt-get -q=2 "$apt_action"; then
+        echo -e "${COLOR_RED}Failed to clean APT package cache.${COLOR_RESET}" >&2
+        return 1
+    fi
+
+    if [[ -d "$cache_dir" ]]; then
+        local after_bytes freed_bytes
+        after_bytes=$(LC_ALL=C du -sb "$cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+        freed_bytes=$((before_bytes - after_bytes))
+        if (( freed_bytes > 0 )); then
+            echo -e "${COLOR_GREEN}APT cache cleaned.${COLOR_RESET} Freed ${COLOR_CYAN}$(format_bytes "$freed_bytes")${COLOR_RESET} ($(format_bytes "$before_bytes") -> $(format_bytes "$after_bytes"))."
+        else
+            echo -e "${COLOR_GREEN}APT cache cleanup completed.${COLOR_RESET}"
+        fi
     fi
 }
 
@@ -1069,13 +1332,17 @@ main() {
             shift
             cmd_world "$@"
             ;;
-        update|up)
+        check|chk|update|up)
             shift
-            cmd_update "$@"
+            cmd_check "$@"
             ;;
         upgrade|ug)
             shift
             cmd_upgrade "$@"
+            ;;
+        clean|cache)
+            shift
+            cmd_clean "$@"
             ;;
         orphans|autoremove)
             local subcmd="$1"
